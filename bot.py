@@ -62,7 +62,7 @@ from checker import (
 
 # ==================== CONFIG ====================
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8715756346:AAHXSSsgz2MYp8PhaZY88NUpbwfqgRxvLDA").strip()
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8636160046:AAHNuuDo0H2bMYdpL86L8ukdM6TGfcmlKM8").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "8014518098"))
 
 ALLOWED_USER_IDS = {
