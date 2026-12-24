@@ -62,7 +62,7 @@ from checker import (
 
 # ==================== CONFIG ====================
 
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "8636160046:AAGV4vYA-jvnQq1dnwf0P65lQHpEIYWAXkY").strip()
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "9221086975:AAER8E4LM-KIVcSVcaT1ACLytJ7Xsuie1kE").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "8014518098"))
 
 ALLOWED_USER_IDS = {
@@ -193,8 +193,7 @@ class CheckJob:
         self.total = len(self.cookies)
 
 
-# ==================== AUTH ====================
-
+# ==================== AUTH ==================
 def restricted(func):
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u = update.effective_user
