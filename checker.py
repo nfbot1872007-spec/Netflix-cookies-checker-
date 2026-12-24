@@ -1,4 +1,4 @@
-"""checker.py — Netflix Checker v8.2: all cookie formats, tier-folder ZIP export."""
+"""checker.py — Netflix Checker v8.2: all cookie formats (fixed Netscape matcher)."""
 
 import contextlib
 import io
@@ -757,23 +757,55 @@ def parse_json_cookies(text: str) -> dict:
 
 
 def parse_netscape_cookies(text: str) -> dict:
+    """Strict Netscape parser.
+    A valid Netscape line has:
+      domain TRUE/FALSE / TRUE/FALSE expiry name value
+    separated by TABs (standard) or spaces (Telegram wraps tabs).
+    Header strings like 'NetflixId=...; SecureNetflixId=...' are NOT Netscape.
+    """
     cookies = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line:
             continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            continue
+
         parts = line.split("\t")
         if len(parts) < 7:
             sp = line.split()
-            if len(sp) >= 7 and (
-                "netflix" in sp[0].lower() or sp[0].startswith(".")
+            if (
+                len(sp) >= 7
+                and "=" not in sp[0]
+                and ("netflix" in sp[0].lower() or sp[0].startswith("."))
+                and sp[1].upper() in ("TRUE", "FALSE")
+                and sp[2] == "/"
+                and sp[3].upper() in ("TRUE", "FALSE")
+                and re.match(r"^\d+(\.\d+)?$", sp[4]) is not None
             ):
                 parts = sp
-        if len(parts) >= 7:
-            name = parts[5].strip()
-            value = parts[6].strip()
-            if name and value:
-                cookies[name] = value
+
+        if len(parts) < 7:
+            continue
+
+        domain = parts[0].strip()
+        if "=" in domain:
+            continue
+        if parts[1].strip().upper() not in ("TRUE", "FALSE"):
+            continue
+        if parts[2].strip() != "/":
+            continue
+        if parts[3].strip().upper() not in ("TRUE", "FALSE"):
+            continue
+        if not re.match(r"^\d+(\.\d+)?$", parts[4].strip()):
+            continue
+
+        name = parts[5].strip()
+        value = parts[6].strip()
+        if name and value and "=" not in name:
+            cookies[name] = value
     return cookies
 
 
@@ -882,12 +914,12 @@ def split_json_cookies(text: str) -> list:
         if not data:
             return [text]
 
-        # Case 1: Cookie-Editor single account: [ {name, value}, ... ]
+        # Cookie-Editor single account: [ {name, value}, ... ]
         if all(isinstance(x, dict) and "name" in x and "value" in x for x in data):
             s = _cookie_items_to_string(data)
             return [s] if s else [text]
 
-        # Case 2: multi-account list
+        # multi-account list
         out = []
         for obj in data:
             if isinstance(obj, list):
