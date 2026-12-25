@@ -1,4 +1,4 @@
-"""bot.py — Premium UI + /feedback to owner + /stats (user tracking)."""
+"""bot.py — Premium UI: ZIP / TXT / Cookies TXT / Login Links TXT, no Normal Cards."""
 
 import asyncio
 import contextlib
@@ -48,6 +48,8 @@ from proxy import (
 from checker import (
     CheckResult,
     auto_parse_cookies,
+    build_cookies_txt,
+    build_links_txt,
     build_results_txt,
     build_results_zip,
     change_password,
@@ -80,7 +82,7 @@ MAX_THREADS = int(os.environ.get("MAX_THREADS", "100"))
 DEFAULT_THREADS = int(os.environ.get("DEFAULT_THREADS", "20"))
 DEFAULT_RETRIES = int(os.environ.get("DEFAULT_RETRIES", "2"))
 MAX_COOKIES_PER_JOB = int(os.environ.get("MAX_COOKIES_PER_JOB", "50000"))
-CHECK_TIMEOUT = int(os.environ.get("CHECK_TIMEOUT", "30"))
+CHECK_TIMEOUT = int(os.environ.get("CHECK_TIMEOUT", "45"))
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -113,7 +115,6 @@ def init_users_db() -> None:
 
 
 def track_user(user) -> bool:
-    """Upsert user. Returns True if this is a brand-new user."""
     if not user or getattr(user, "is_bot", False):
         return False
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -153,13 +154,7 @@ def _stats_snapshot() -> dict:
     cut_7d = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     cut_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
 
-    out = {
-        "total": 0,
-        "d1": 0,
-        "d7": 0,
-        "d30": 0,
-        "recent": [],
-    }
+    out = {"total": 0, "d1": 0, "d7": 0, "d30": 0, "recent": []}
     with _USER_DB_LOCK:
         try:
             conn = sqlite3.connect(DB_PATH, timeout=15)
@@ -663,37 +658,52 @@ async def send_results_txt(bot, chat_id: int, results: list, job_no: int = 0, ca
         return False
 
 
-async def _send_normal_cards(bot, chat_id: int, results: list):
-    to_send = [r for r in results if r.status in ("HIT", "ON_HOLD")]
-    if not to_send:
-        to_send = [r for r in results if r.status == "FREE"]
-    if not to_send:
-        with contextlib.suppress(TelegramError):
-            await bot.send_message(chat_id, "No HIT/ON_HOLD results to send as normal cards.")
-        return
-
-    for r in to_send:
-        hid = ST.add_hit(r)
-        try:
-            await bot.send_message(
+async def send_cookies_txt(bot, chat_id: int, results: list, job_no: int = 0, caption: str = ""):
+    pack = [r for r in results if r.status in ("HIT", "ON_HOLD", "FREE")]
+    if not pack:
+        return False
+    data = build_cookies_txt(pack)
+    buf = io.BytesIO(data)
+    fname = f"Hits_Netflix_Cookies_{job_no or int(time.time())}.txt"
+    try:
+        await asyncio.wait_for(
+            bot.send_document(
                 chat_id,
-                format_hit(r),
+                document=buf,
+                filename=fname,
+                caption=caption or f"🍪 <b>{len(pack)}</b> cookies only (TXT)",
                 parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-                reply_markup=hit_keyboard(hid, r),
-            )
-        except RetryAfter as e:
-            await asyncio.sleep(float(e.retry_after) + 1)
-            with contextlib.suppress(TelegramError):
-                await bot.send_message(
-                    chat_id,
-                    format_hit(r),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=hit_keyboard(hid, r),
-                )
-        except TelegramError as e:
-            log.warning("normal send failed: %s", e)
-        await asyncio.sleep(0.55)
+            ),
+            timeout=30,
+        )
+        return True
+    except Exception as exc:
+        log.warning("cookies txt send failed: %s", exc)
+        return False
+
+
+async def send_links_txt(bot, chat_id: int, results: list, job_no: int = 0, caption: str = ""):
+    pack = [r for r in results if r.status in ("HIT", "ON_HOLD", "FREE")]
+    if not pack:
+        return False
+    data = build_links_txt(pack)
+    buf = io.BytesIO(data)
+    fname = f"Hits_Netflix_Links_{job_no or int(time.time())}.txt"
+    try:
+        await asyncio.wait_for(
+            bot.send_document(
+                chat_id,
+                document=buf,
+                filename=fname,
+                caption=caption or f"🔗 <b>{len(pack)}</b> login links (TXT)",
+                parse_mode=ParseMode.HTML,
+            ),
+            timeout=30,
+        )
+        return True
+    except Exception as exc:
+        log.warning("links txt send failed: %s", exc)
+        return False
 
 
 # ==================== JOB RUNNER ====================
@@ -875,7 +885,8 @@ async def _run_job(bot, job: CheckJob):
                     InlineKeyboardButton("📄 TXT", callback_data=f"res:txt:{job.job_no}"),
                 ],
                 [
-                    InlineKeyboardButton("📋 Normal Cards", callback_data=f"res:normal:{job.job_no}"),
+                    InlineKeyboardButton("🍪 Cookies TXT", callback_data=f"res:cookies:{job.job_no}"),
+                    InlineKeyboardButton("🔗 Login Links TXT", callback_data=f"res:links:{job.job_no}"),
                 ],
             ]
         )
@@ -1026,7 +1037,6 @@ async def cmd_id(update, ctx):
 
 
 async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Owner-only usage statistics."""
     u = update.effective_user
     msg = update.effective_message
     if not u or not msg:
@@ -1067,7 +1077,6 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_feedback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Open to ANY user. Sends exact format to OWNER_ID."""
     msg = update.effective_message
     u = update.effective_user
     if not msg or not u:
@@ -1162,7 +1171,8 @@ async def cmd_status(update, ctx):
                     InlineKeyboardButton("📄 TXT", callback_data=f"res:txt:{job.job_no}"),
                 ],
                 [
-                    InlineKeyboardButton("📋 Normal Cards", callback_data=f"res:normal:{job.job_no}"),
+                    InlineKeyboardButton("🍪 Cookies TXT", callback_data=f"res:cookies:{job.job_no}"),
+                    InlineKeyboardButton("🔗 Login Links TXT", callback_data=f"res:links:{job.job_no}"),
                 ],
             ]
         )
@@ -1440,6 +1450,12 @@ async def cmd_export(update, ctx):
             await send_results_txt(ctx.bot, update.effective_chat.id, pack,
                                    job_no=job.job_no,
                                    caption=f"📄 <b>{len(pack)}</b> accounts (TXT + links)")
+            await send_cookies_txt(ctx.bot, update.effective_chat.id, pack,
+                                   job_no=job.job_no,
+                                   caption=f"🍪 <b>{len(pack)}</b> cookies only (TXT)")
+            await send_links_txt(ctx.bot, update.effective_chat.id, pack,
+                                 job_no=job.job_no,
+                                 caption=f"🔗 <b>{len(pack)}</b> login links (TXT)")
             return
     try:
         conn = sqlite3.connect(DB_PATH)
@@ -1467,6 +1483,10 @@ async def cmd_export(update, ctx):
                            caption=f"📦 <b>{len(results)}</b> hits (ZIP + tiers + flags)")
     await send_results_txt(ctx.bot, update.effective_chat.id, results,
                            caption=f"📄 <b>{len(results)}</b> hits (TXT + links)")
+    await send_cookies_txt(ctx.bot, update.effective_chat.id, results,
+                           caption=f"🍪 <b>{len(results)}</b> cookies only (TXT)")
+    await send_links_txt(ctx.bot, update.effective_chat.id, results,
+                         caption=f"🔗 <b>{len(results)}</b> login links (TXT)")
 
 
 @restricted
@@ -1545,7 +1565,7 @@ async def on_hit_action(update, ctx):
 
 async def on_result_choice(update, ctx):
     q = update.callback_query
-    m = re.match(r"^res:(zip|txt|normal):(\d+)$", q.data)
+    m = re.match(r"^res:(zip|txt|cookies|links):(\d+)$", q.data)
     if not m:
         await q.answer("Invalid")
         return
@@ -1576,9 +1596,18 @@ async def on_result_choice(update, ctx):
             ctx.bot, chat_id, pack, job_no=job.job_no,
             caption=f"📄 <b>Hits_Netflix_{job.job_no}.txt</b>\nFlags + cookies + PC/TV/MOB links",
         )
-    elif action == "normal":
-        await q.answer("Sending normal hit cards…")
-        asyncio.create_task(_send_normal_cards(ctx.bot, chat_id, pack))
+    elif action == "cookies":
+        await q.answer("Sending Cookies TXT…")
+        await send_cookies_txt(
+            ctx.bot, chat_id, pack, job_no=job.job_no,
+            caption=f"🍪 <b>Hits_Netflix_Cookies_{job.job_no}.txt</b>\nCookies only",
+        )
+    elif action == "links":
+        await q.answer("Sending Login Links TXT…")
+        await send_links_txt(
+            ctx.bot, chat_id, pack, job_no=job.job_no,
+            caption=f"🔗 <b>Hits_Netflix_Links_{job.job_no}.txt</b>\nLogin links only",
+        )
 
 
 async def on_nav(update, ctx):
@@ -1897,7 +1926,6 @@ async def handle_text(update, ctx):
 
 
 async def track_all_updates(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Runs on every update (group -1). Tracks unique users in bot_users."""
     u = update.effective_user
     if u and not u.is_bot:
         track_user(u)
@@ -1961,7 +1989,6 @@ def main():
         .build()
     )
 
-    # Track every update from a real user BEFORE other handlers run
     app.add_handler(TypeHandler(Update, track_all_updates), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start))
