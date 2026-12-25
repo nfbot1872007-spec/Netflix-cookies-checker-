@@ -1,4 +1,4 @@
-"""bot.py — Premium UI: fixed 100% finalization, done-status summary, /feedback to owner."""
+"""bot.py — Premium UI + /feedback to owner + /stats (user tracking)."""
 
 import asyncio
 import contextlib
@@ -14,7 +14,7 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
@@ -32,6 +32,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -86,6 +87,101 @@ logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
 )
 log = logging.getLogger("nftg")
+
+# ==================== USER TRACKING DB ====================
+
+_USER_DB_LOCK = threading.Lock()
+
+
+def init_users_db() -> None:
+    with _USER_DB_LOCK:
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15)
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS bot_users (
+                       user_id    INTEGER PRIMARY KEY,
+                       username   TEXT,
+                       first_name TEXT,
+                       last_name  TEXT,
+                       last_seen  TEXT
+                   )"""
+            )
+            conn.commit()
+            conn.close()
+        except Exception as exc:
+            log.warning("init_users_db failed: %s", exc)
+
+
+def track_user(user) -> bool:
+    """Upsert user. Returns True if this is a brand-new user."""
+    if not user or getattr(user, "is_bot", False):
+        return False
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _USER_DB_LOCK:
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15)
+            cur = conn.cursor()
+            cur.execute("SELECT 1 FROM bot_users WHERE user_id=?", (user.id,))
+            exists = cur.fetchone() is not None
+            cur.execute(
+                """INSERT INTO bot_users (user_id, username, first_name, last_name, last_seen)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                       username   = excluded.username,
+                       first_name = excluded.first_name,
+                       last_name  = excluded.last_name,
+                       last_seen  = excluded.last_seen""",
+                (
+                    user.id,
+                    user.username or "",
+                    user.first_name or "",
+                    user.last_name or "",
+                    now,
+                ),
+            )
+            conn.commit()
+            conn.close()
+            return not exists
+        except Exception as exc:
+            log.warning("track_user failed: %s", exc)
+            return False
+
+
+def _stats_snapshot() -> dict:
+    now = datetime.now()
+    cut_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    cut_7d = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    cut_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+
+    out = {
+        "total": 0,
+        "d1": 0,
+        "d7": 0,
+        "d30": 0,
+        "recent": [],
+    }
+    with _USER_DB_LOCK:
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15)
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM bot_users")
+            out["total"] = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (cut_24h,))
+            out["d1"] = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (cut_7d,))
+            out["d7"] = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (cut_30d,))
+            out["d30"] = cur.fetchone()[0]
+            cur.execute(
+                "SELECT user_id, username, first_name, last_name, last_seen "
+                "FROM bot_users ORDER BY last_seen DESC LIMIT 10"
+            )
+            out["recent"] = cur.fetchall()
+            conn.close()
+        except Exception as exc:
+            log.warning("_stats_snapshot failed: %s", exc)
+    return out
+
 
 # ==================== MENU ====================
 
@@ -193,7 +289,8 @@ class CheckJob:
         self.total = len(self.cookies)
 
 
-# ==================== AUTH ==================
+# ==================== AUTH ====================
+
 def restricted(func):
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u = update.effective_user
@@ -726,10 +823,6 @@ async def _run_job(bot, job: CheckJob):
                 job.bad += 1
                 job.last_error = result.msg or st
 
-            # IMPORTANT: DO NOT call bot.edit_message_text here.
-            # _progress_reporter handles UI updates every 2.5s.
-            # Per-item concurrent edits caused Telegram flood-wait hang at 100%.
-
     workers = [asyncio.create_task(worker()) for _ in range(job.threads)]
     try:
         await asyncio.gather(*workers, return_exceptions=True)
@@ -932,8 +1025,49 @@ async def cmd_id(update, ctx):
     )
 
 
+async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner-only usage statistics."""
+    u = update.effective_user
+    msg = update.effective_message
+    if not u or not msg:
+        return
+    if u.id != OWNER_ID and u.id not in ALLOWED_USER_IDS:
+        await msg.reply_text("🚫 Owner only.")
+        return
+
+    s = _stats_snapshot()
+    lines = [
+        "📊 <b>Bot Usage Statistics</b>",
+        "────────────────────",
+        f"👥 Total unique users: <b>{s['total']}</b>",
+        f"🟢 Active last 24h: <b>{s['d1']}</b>",
+        f"🟢 Active last 7 days: <b>{s['d7']}</b>",
+        f"🟢 Active last 30 days: <b>{s['d30']}</b>",
+    ]
+
+    if s["recent"]:
+        lines.append("")
+        lines.append("🕒 <b>Last 10 users</b>")
+        for uid, username, first_name, last_name, last_seen in s["recent"]:
+            uname = f"@{esc(username)}" if username else "—"
+            name = " ".join(x for x in (first_name, last_name) if x).strip() or "Unknown"
+            lines.append(
+                f"• <code>{uid}</code> · {uname} · {esc(name[:30])} · "
+                f"<i>{esc(last_seen or '')}</i>"
+            )
+    else:
+        lines.append("")
+        lines.append("No users tracked yet.")
+
+    await msg.reply_text(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
 async def cmd_feedback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Open to ANY user (even random / restricted). Sends exact format to OWNER_ID."""
+    """Open to ANY user. Sends exact format to OWNER_ID."""
     msg = update.effective_message
     u = update.effective_user
     if not msg or not u:
@@ -1634,6 +1768,7 @@ async def menu_settings(update, ctx):
         "<code>/threads N</code> — workers\n"
         "<code>/retries N</code> — retries\n"
         "<code>/feedback &lt;msg&gt;</code> — send feedback to owner\n"
+        "<code>/stats</code> — usage stats (owner)\n"
         "<code>/zip</code> — download last results\n"
         "<code>/clearhits</code> — clear DB",
         parse_mode=ParseMode.HTML,
@@ -1761,6 +1896,13 @@ async def handle_text(update, ctx):
         await launch_job(update, ctx, cookies, mode=mode)
 
 
+async def track_all_updates(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Runs on every update (group -1). Tracks unique users in bot_users."""
+    u = update.effective_user
+    if u and not u.is_bot:
+        track_user(u)
+
+
 async def on_error(update, ctx):
     log.exception("Unhandled error", exc_info=ctx.error)
 
@@ -1772,6 +1914,7 @@ async def post_init(app):
         init_db(DB_PATH)
     except Exception:
         pass
+    init_users_db()
     loop = asyncio.get_running_loop()
     loop.set_default_executor(
         ThreadPoolExecutor(max_workers=MAX_THREADS, thread_name_prefix="chk")
@@ -1791,6 +1934,7 @@ async def post_init(app):
             ("threads", "👥 Set workers"),
             ("retries", "🔄 Set retries"),
             ("feedback", "💬 Send feedback to owner"),
+            ("stats", "📊 Bot usage stats (owner)"),
             ("clearhits", "🧹 Clear hits DB"),
             ("cancel", "❌ Cancel active flow"),
             ("id", "👤 Your ID"),
@@ -1817,10 +1961,14 @@ def main():
         .build()
     )
 
+    # Track every update from a real user BEFORE other handlers run
+    app.add_handler(TypeHandler(Update, track_all_updates), group=-1)
+
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("feedback", cmd_feedback))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("stop", cmd_stop))
