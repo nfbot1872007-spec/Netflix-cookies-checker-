@@ -1,4 +1,4 @@
-"""bot.py — Premium UI: ZIP / TXT / Cookies TXT / Login Links TXT, no Normal Cards."""
+"""bot.py — Premium UI: broadcast to all users, multi-page checker, fast proxy."""
 
 import asyncio
 import contextlib
@@ -82,7 +82,7 @@ MAX_THREADS = int(os.environ.get("MAX_THREADS", "100"))
 DEFAULT_THREADS = int(os.environ.get("DEFAULT_THREADS", "20"))
 DEFAULT_RETRIES = int(os.environ.get("DEFAULT_RETRIES", "2"))
 MAX_COOKIES_PER_JOB = int(os.environ.get("MAX_COOKIES_PER_JOB", "50000"))
-CHECK_TIMEOUT = int(os.environ.get("CHECK_TIMEOUT", "45"))
+CHECK_TIMEOUT = int(os.environ.get("CHECK_TIMEOUT", "35"))
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -146,6 +146,18 @@ def track_user(user) -> bool:
         except Exception as exc:
             log.warning("track_user failed: %s", exc)
             return False
+
+
+def get_all_user_ids() -> list[int]:
+    with _USER_DB_LOCK:
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=15)
+            rows = conn.execute("SELECT user_id FROM bot_users ORDER BY last_seen DESC").fetchall()
+            conn.close()
+            return [int(r[0]) for r in rows if r and r[0]]
+        except Exception as exc:
+            log.warning("get_all_user_ids failed: %s", exc)
+            return []
 
 
 def _stats_snapshot() -> dict:
@@ -1076,6 +1088,102 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Owner-only: broadcast text or replied message to all tracked users."""
+    u = update.effective_user
+    msg = update.effective_message
+    if not u or not msg:
+        return
+    if u.id != OWNER_ID:
+        await msg.reply_text("🚫 Owner only.")
+        return
+
+    user_ids = get_all_user_ids()
+    if not user_ids:
+        await msg.reply_text("No tracked users yet.")
+        return
+
+    target_msg = msg.reply_to_message
+    text = " ".join(ctx.args).strip() if ctx.args else ""
+
+    if not target_msg and not text:
+        await msg.reply_text(
+            "📣 <b>Broadcast</b>\n"
+            "────────────────────\n"
+            "Usage:\n"
+            "• <code>/broadcast &lt;message&gt;</code>\n"
+            "• Reply to any message (text/photo/video/document) with <code>/broadcast</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status = await msg.reply_text(
+        f"📣 Broadcasting to <b>{len(user_ids)}</b> users…",
+        parse_mode=ParseMode.HTML,
+    )
+
+    sent = 0
+    failed = 0
+    total = len(user_ids)
+
+    for idx, uid in enumerate(user_ids, 1):
+        try:
+            if target_msg:
+                await ctx.bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=target_msg.chat_id,
+                    message_id=target_msg.message_id,
+                )
+            else:
+                await ctx.bot.send_message(
+                    uid,
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            sent += 1
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after) + 1)
+            try:
+                if target_msg:
+                    await ctx.bot.copy_message(
+                        chat_id=uid,
+                        from_chat_id=target_msg.chat_id,
+                        message_id=target_msg.message_id,
+                    )
+                else:
+                    await ctx.bot.send_message(
+                        uid, text, parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                sent += 1
+            except Exception:
+                failed += 1
+        except TelegramError:
+            failed += 1
+        except Exception:
+            failed += 1
+
+        await asyncio.sleep(0.05)
+        if idx % 25 == 0:
+            with contextlib.suppress(TelegramError):
+                await status.edit_text(
+                    f"📣 Broadcasting… <b>{idx}</b>/{total} "
+                    f"(✅ {sent} · ❌ {failed})",
+                    parse_mode=ParseMode.HTML,
+                )
+
+    with contextlib.suppress(TelegramError):
+        await status.edit_text(
+            "✅ <b>Broadcast complete</b>\n"
+            "────────────────────\n"
+            f"📤 Sent: <b>{sent}</b>\n"
+            f"❌ Failed/blocked: <b>{failed}</b>\n"
+            f"👥 Total: <b>{total}</b>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
 async def cmd_feedback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     u = update.effective_user
@@ -1255,7 +1363,7 @@ async def _handle_proxy_text(update, ctx, raw: str, merge: bool = True):
         return
 
     total = len(proxies)
-    workers = min(60, max(4, total))
+    workers = min(80, max(4, total))
     start_time = time.monotonic()
 
     progress = {
@@ -1798,6 +1906,7 @@ async def menu_settings(update, ctx):
         "<code>/retries N</code> — retries\n"
         "<code>/feedback &lt;msg&gt;</code> — send feedback to owner\n"
         "<code>/stats</code> — usage stats (owner)\n"
+        "<code>/broadcast &lt;msg&gt;</code> — broadcast to all users (owner)\n"
         "<code>/zip</code> — download last results\n"
         "<code>/clearhits</code> — clear DB",
         parse_mode=ParseMode.HTML,
@@ -1963,6 +2072,7 @@ async def post_init(app):
             ("retries", "🔄 Set retries"),
             ("feedback", "💬 Send feedback to owner"),
             ("stats", "📊 Bot usage stats (owner)"),
+            ("broadcast", "📣 Broadcast to all users (owner)"),
             ("clearhits", "🧹 Clear hits DB"),
             ("cancel", "❌ Cancel active flow"),
             ("id", "👤 Your ID"),
@@ -1996,6 +2106,7 @@ def main():
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("feedback", cmd_feedback))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler(["broadcast", "sendall"], cmd_broadcast))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("stop", cmd_stop))
