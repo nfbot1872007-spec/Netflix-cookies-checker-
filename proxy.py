@@ -1,4 +1,4 @@
-"""proxy.py — Proxy parsing, Netflix-compatible testing & rotating ProxyPool."""
+"""proxy.py — Fast Netflix proxy testing & rotating ProxyPool."""
 
 import contextlib
 import random
@@ -19,13 +19,14 @@ except ImportError:
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+# Lightweight endpoints for fast proxy filter
 PROXY_TEST_URLS = [
-    "https://www.netflix.com/account/membership",
-    "https://www.netflix.com/account",
+    "https://www.netflix.com/robots.txt",
+    "https://www.netflix.com/login",
 ]
-PROXY_TIMEOUT = 12
-PROXY_COOLDOWN = 120
-PROXY_TEST_PARALLEL = 60
+PROXY_TIMEOUT = 8
+PROXY_COOLDOWN = 90
+PROXY_TEST_PARALLEL = 80
 
 _TEST_HEADERS = {
     "User-Agent": (
@@ -99,7 +100,6 @@ def _make_test_session():
 
 
 def check_proxy(proxy_str: str):
-    """Returns (ok, msg, latency_ms). Alive only if Netflix account page loads."""
     proxy = parse_proxy(proxy_str)
     if not proxy:
         return False, "invalid_format", 0.0
@@ -127,7 +127,7 @@ def check_proxy(proxy_str: str):
                 last_msg = f"HTTP {r.status_code}"
                 continue
 
-            if r.status_code == 200 and "netflix.com" in final_url and len(body) > 500:
+            if r.status_code == 200 and "netflix.com" in final_url and len(body) >= 20:
                 return True, "OK", elapsed
 
             last_msg = f"HTTP {r.status_code}"
@@ -138,8 +138,6 @@ def check_proxy(proxy_str: str):
 
 
 def test_proxies_parallel(proxies, progress_cb=None, stop_event=None):
-    """Returns list of (proxy, latency_ms) alive.
-    progress_cb(done, total, alive, dead, last_msg) called after each test."""
     if not proxies:
         return []
 
